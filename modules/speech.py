@@ -1,4 +1,4 @@
-"""Interruptible speech output. English/Latin: Windows SAPI via PowerShell.
+﻿"""Interruptible speech output. English/Latin: Windows SAPI via PowerShell.
 Kannada/Hindi/Tamil/Telugu: Edge neural TTS (edge-tts) with Google TTS fallback + pygame-ce playback."""
 from __future__ import annotations
 import asyncio, os, re, subprocess, tempfile, threading
@@ -66,15 +66,31 @@ class Speaker:
                 self.last_error = f"Speech failed: {e}"
 
     def _sapi(self, text: str, gen: int):
-        safe = text.replace("'", "''")
-        ps = ("Add-Type -AssemblyName System.Speech; "
-              "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-              f"$s.Speak('{safe}')")
-        with self._lock:
-            if gen != self._gen:
-                return
-            self._proc = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps])
-        self._proc.wait()
+        txt_path = os.path.join(tempfile.gettempdir(), f"hci_sapi_{gen}.txt")
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.write(text)
+        safe_path = txt_path.replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$t = Get-Content -Raw -Encoding UTF8 '{safe_path}'; "
+            "$s.Speak($t)"
+        )
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            with self._lock:
+                if gen != self._gen:
+                    return
+                self._proc = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-Command", ps],
+                    creationflags=flags,
+                )
+            self._proc.wait()
+        finally:
+            try:
+                os.remove(txt_path)
+            except OSError:
+                pass
 
     def _play_mp3(self, path: str, gen: int):
         import pygame
@@ -103,19 +119,24 @@ class Speaker:
 
     def _edge(self, text: str, voice: str, gen: int):
         import edge_tts
-        path = os.path.join(tempfile.gettempdir(), f"hci_tts_{gen}.mp3")
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(edge_tts.Communicate(text, voice).save(path))
-        finally:
-            loop.close()
-        if gen != self._gen:
+        for idx, chunk in enumerate(_split_tts_chunks(text, 220)):
+            if gen != self._gen:
+                return
+            path = os.path.join(tempfile.gettempdir(), f"hci_tts_{gen}_{idx}.mp3")
+            loop = asyncio.new_event_loop()
             try:
-                os.remove(path)
-            except OSError:
-                pass
-            return
-        self._play_mp3(path, gen)
+                loop.run_until_complete(
+                    asyncio.wait_for(edge_tts.Communicate(chunk, voice).save(path), timeout=10)
+                )
+            finally:
+                loop.close()
+            if gen != self._gen:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                return
+            self._play_mp3(path, gen)
 
     def _gtts(self, text: str, tl: str, gen: int):
         import requests
